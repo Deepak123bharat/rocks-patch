@@ -373,46 +373,53 @@ function patch.read_patch(filename, data)
   return files, all_ok
 end
 
-local function find_hunk(file, h, hno)
-  for fuzz=0,2 do
-    local lineno = h.startsrc
-    for i=0,#file do
-      local found = true
-      local location = lineno
-      for l, hline in ipairs(h.text) do
-        if l > fuzz then
-          -- todo: \ No newline at the end of file
-          if startswith(hline, " ") or startswith(hline, "-") then
-            local line = file[lineno]
-            lineno = lineno + 1
-            if not line or #line == 0 then
-              found = false
-              break
-            end
-            if endlstrip(line) ~= endlstrip(hline:sub(2)) then
-              found = false
-              break
-            end
-          end
-        end
+local function matches(file, hunk, start)
+  local index = start
+  for _, line in ipairs(hunk.text) do
+    local op = line:sub(1, 1)
+    if op == " " or op == "-" then
+      if not file[index] or endlstrip(file[index]) ~= endlstrip(line:sub(2)) then
+        return false
       end
-      if found then
-        local offset = location - h.startsrc - fuzz
-        if offset ~= 0 then
-          warning(format("Hunk %d found at offset %d%s...", hno, offset, fuzz == 0 and "" or format(" (fuzz %d)", fuzz)))
-        end
-        h.startsrc = location
-        h.starttgt = h.starttgt + offset
-        for _=1,fuzz do
-           table.remove(h.text, 1)
-           table.remove(h.text, #h.text)
-        end
-        return true
-      end
-      lineno = i
+      index = index + 1
     end
   end
-  return false
+  return index - start == hunk.linessrc
+end
+
+-- Keep match positions separate from the caller's patch. A shifted hunk is
+-- safe only when every source line matches at exactly one remaining position.
+local function locate(file, hunk, first)
+  local requested = hunk.startsrc
+  if requested >= first and matches(file, hunk, requested) then
+    return requested
+  end
+
+  local found
+  for start = first, #file - hunk.linessrc + 1 do
+    if matches(file, hunk, start) then
+      if found then return nil, "ambiguous source" end
+      found = start
+    end
+  end
+  if not found then return nil, "source does not match" end
+  return found
+end
+
+local function find_hunks(file, hunks)
+  if not hunks or #hunks == 0 then return nil, "no hunks" end
+  local positions = {}
+  local first = 1
+  for i, hunk in ipairs(hunks) do
+    if hunk.invalid or hunk.linessrc == 0 then
+      return nil, format("invalid source range in hunk %d", i)
+    end
+    local start, err = locate(file, hunk, first)
+    if not start then return nil, format("hunk %d: %s", i, err) end
+    positions[i] = start
+    first = start + hunk.linessrc
+  end
+  return positions
 end
 
 local function load_file(filename)
@@ -425,51 +432,13 @@ local function load_file(filename)
   return lines
 end
 
-local function find_hunks(file, hunks)
-  for hno, h in ipairs(hunks) do
-    find_hunk(file, h, hno)
-  end
-end
-
-local function check_patched(file, hunks)
-  local lineno = 1
-  local ok, err = pcall(function()
-    if #file == 0 then
-      error('nomatch', 0)
-    end
-    for hno, h in ipairs(hunks) do
-      -- skip to line just before hunk starts
-      if #file < h.starttgt then
-        error('nomatch', 0)
-      end
-      lineno = h.starttgt
-      for _, hline in ipairs(h.text) do
-        -- todo: \ No newline at the end of file
-        if not startswith(hline, "-") and not startswith(hline, "\\") then
-          local line = file[lineno]
-          lineno = lineno + 1
-          if #line == 0 then
-            error('nomatch', 0)
-          end
-          if endlstrip(line) ~= endlstrip(hline:sub(2)) then
-            warning(format("file is not patched - failed hunk: %d", hno))
-            error('nomatch', 0)
-          end
-        end
-      end
-    end
-  end)
-  -- todo: display failed hunk, i.e. expected/found
-  return err ~= 'nomatch'
-end
-
 -- Render the same snapshot that was validated. Do not reopen the original.
-local function render(file, hunks)
+local function render(file, hunks, positions)
   local output = {}
   local index = 1
   local newline
-  for _, h in ipairs(hunks) do
-    while index < h.startsrc do
+  for i, h in ipairs(hunks) do
+    while index < positions[i] do
       local line = file[index]
       local ending = line:match("([\r\n]+)$")
       if ending then
@@ -541,12 +510,6 @@ local function patch_file(source, target, epoch, hunks, strip, create_delete)
 
   -- validate before patching
   local file, err = load_file(source)
-  local hunkno = 1
-  local hunk = hunks[hunkno]
-  local hunkfind = {}
-  local validhunks = 0
-  local canpatch = false
-  local hunklineno
   if not file then
     return false, err or "failed reading file " .. source
   end
@@ -562,94 +525,22 @@ local function patch_file(source, target, epoch, hunks, strip, create_delete)
     end
   end
 
-  find_hunks(file, hunks)
+  local positions, match_err = find_hunks(file, hunks)
+  if not positions then return false, source .. ": " .. match_err end
 
-  local function process_line(line, lineno)
-    if not hunk or lineno < hunk.startsrc then
-      return false
-    end
-    if lineno == hunk.startsrc then
-      hunkfind = {}
-      for _,x in ipairs(hunk.text) do
-        if x:sub(1,1) == ' ' or x:sub(1,1) == '-' then
-          hunkfind[#hunkfind+1] = endlstrip(x:sub(2))
-        end
-      end
-      hunklineno = 1
-
-      -- todo \ No newline at end of file
-    end
-    -- check hunks in source file
-    if lineno < hunk.startsrc + #hunkfind - 1 then
-      if endlstrip(line) == hunkfind[hunklineno] then
-        hunklineno = hunklineno + 1
-      else
-        debug(format("hunk no.%d doesn't match source file %s",
-                     hunkno, source))
-        -- file may be already patched, but check other hunks anyway
-        hunkno = hunkno + 1
-        if hunkno <= #hunks then
-          hunk = hunks[hunkno]
-          return false
-        else
-          return true
-        end
-      end
-    end
-    -- check if processed line is the last line
-    if lineno == hunk.startsrc + #hunkfind - 1 then
-      debug(format("file %s hunk no.%d -- is ready to be patched",
-                   source, hunkno))
-      hunkno = hunkno + 1
-      validhunks = validhunks + 1
-      if hunkno <= #hunks then
-        hunk = hunks[hunkno]
-      else
-        if validhunks == #hunks then
-          -- patch file
-          canpatch = true
-          return true
-        end
-      end
-    end
-    return false
-  end
-
-  local done = false
-  for lineno, line in ipairs(file) do
-    done = process_line(line, lineno)
-    if done then
-      break
-    end
-  end
-  if not done then
-    if hunkno <= #hunks and not create_file then
-      warning(format("premature end of source file %s at hunk %d",
-                     source, hunkno))
-      return false
-    end
-  end
-  if validhunks < #hunks then
-    if check_patched(file, hunks) then
-      warning(format("already patched  %s", source))
-    elseif not create_file then
-      warning(format("source file is different - %s", source))
-      return false
-    end
-  end
-  if not canpatch then
-    return true
-  end
   local backupname = source .. ".orig"
   if exists(backupname) then
     warning(format("can't backup original file to %s - aborting",
                    backupname))
     return false
   end
-  return storage.replace(source, render(file, hunks))
+  return storage.replace(source, render(file, hunks, positions))
 end
 
 function patch.apply_patch(the_patch, strip, create_delete)
+  if #the_patch.source ~= #the_patch.target or #the_patch.source ~= #the_patch.hunks then
+    return false, "incomplete file headers"
+  end
   if not fs.replace_file then
     fs.init(package.config:sub(1, 1) == "\\" and { "win32" } or { "unix" })
   end
