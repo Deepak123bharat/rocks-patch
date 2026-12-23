@@ -54,6 +54,12 @@ end
 -- Keep match positions separate from the caller's patch. A shifted hunk is
 -- safe only when every source line matches at exactly one remaining position.
 local function locate(file, hunk, first)
+  if hunk.linessrc == 0 then
+    -- Unlike a non-empty range, this position counts preceding lines.
+    local next_line = hunk.startsrc + 1
+    if next_line < first or next_line > #file + 1 then return nil, "insertion out of range" end
+    return next_line
+  end
   local requested = hunk.startsrc
   if requested >= first and matches(file, hunk, requested) then
     return requested
@@ -75,7 +81,7 @@ local function find_hunks(file, hunks)
   local positions = {}
   local first = 1
   for i, hunk in ipairs(hunks) do
-    if hunk.invalid or hunk.linessrc == 0 then
+    if hunk.invalid then
       return nil, format("invalid source range in hunk %d", i)
     end
     local start, err = locate(file, hunk, first)
@@ -139,17 +145,35 @@ local function render(file, hunks, positions)
   return table.concat(output)
 end
 
+local windows = package.config:sub(1, 1) == "\\"
+
 local function strip_dirs(filename, strip)
-  if strip == nil then return filename end
-  for _=1,strip do
-    filename=filename:gsub("^[^/]*/", "")
+  if type(filename) ~= "string" or filename:find("%z") then return nil, "invalid path" end
+  if windows then filename = filename:gsub("\\", "/") end
+  if filename:match("^/") or filename:match("/$") or filename:find("//", 1, true)
+     or filename:match("^%a:") then return nil, "expected a relative file path" end
+
+  local parts = {}
+  for part in filename:gmatch("[^/]+") do
+    if part == ".." or (windows and (part:find(":") or (part ~= "." and part:match("[. ]$")))) then
+      return nil, "invalid path component"
+    end
+    if strip > 0 then
+      strip = strip - 1
+    elseif part ~= "." then
+      parts[#parts + 1] = part
+    end
   end
-  return filename
+  if #parts == 0 or filename:match("/%.$") then return nil, "missing path after stripping" end
+  local path = table.concat(parts, "/")
+  local ok, err = storage.parents(path)
+  if not ok then return nil, err end
+  return path
 end
 
 local function creation(path, hunks)
   local h = hunks[1]
-  if #hunks ~= 1 or h.invalid or h.startsrc ~= 0 or h.linessrc ~= 0 or h.starttgt ~= 1 then
+  if #hunks ~= 1 or h.invalid or h.startsrc ~= 0 or h.linessrc ~= 0 or h.starttgt ~= (h.empty and 0 or 1) then
     return false, "invalid creation for " .. path
   end
 
@@ -160,24 +184,28 @@ local function creation(path, hunks)
   end
   if #lines ~= h.linestgt then return false, "incomplete creation for " .. path end
   if lfs.symlinkattributes(path, "mode") then return false, path .. " already exists" end
-  return { kind = "create", path = path, output = table.concat(lines) }
+  return { kind = "create", path = path, output = table.concat(lines), executable = h.executable }
 end
 
-local function plan_file(source, target, epoch, hunks, strip, create_delete)
+local function plan_file(source, target, epoch, hunks, strip, create_delete, operation)
   if not hunks or #hunks == 0 then return false, "missing hunks" end
   local h = hunks[1]
-  local creating = source == "/dev/null" or (epoch and h.startsrc == 0 and h.linessrc == 0)
-  local deleting = target == "/dev/null" or (epoch and h.starttgt == 0 and h.linestgt == 0)
+  local creating = source == "/dev/null" or operation == "create"
+     or (not operation and epoch and h.startsrc == 0 and h.linessrc == 0)
+  local deleting = target == "/dev/null" or operation == "delete"
+     or (not operation and epoch and h.starttgt == 0 and h.linestgt == 0)
   if (creating or deleting) and not create_delete then
     return false, "file creation and deletion are disabled"
   end
   if creating and deleting then return false, "conflicting file operations" end
-  if creating then return creation(strip_dirs(target, strip), hunks) end
+  local path, path_err = strip_dirs(creating and target or source, strip)
+  if not path then return false, path_err end
+  if creating then return creation(path, hunks) end
 
-  local path = strip_dirs(source, strip)
   local mode, err, code = lfs.symlinkattributes(path, "mode")
   if not mode and code == 2 and not deleting then
-    path = strip_dirs(target, strip)
+    path, path_err = strip_dirs(target, strip)
+    if not path then return false, path_err end
     mode, err = lfs.symlinkattributes(path, "mode")
   end
   if mode ~= "file" then return false, err or path .. " is not a regular file" end
@@ -188,7 +216,7 @@ local function plan_file(source, target, epoch, hunks, strip, create_delete)
   local file, read_err, input = load_file(path)
   if not file then return false, read_err end
   if deleting then
-    if #hunks ~= 1 or h.invalid or h.startsrc ~= 1 or h.linessrc ~= #file
+    if #hunks ~= 1 or h.invalid or h.startsrc ~= (h.empty and 0 or 1) or h.linessrc ~= #file
        or h.starttgt ~= 0 or h.linestgt ~= 0 or not matches(file, h, 1) then
       return false, "deletion does not match " .. path
     end
@@ -212,16 +240,19 @@ function patch.apply_patch(the_patch, strip, create_delete)
   if #the_patch.source ~= #the_patch.target or #the_patch.source ~= #the_patch.hunks then
     return false, "incomplete file headers"
   end
+  if strip == nil then strip = 0 end
+  if type(strip) ~= "number" or strip < 0 or strip % 1 ~= 0 then
+    return false, "strip must be a non-negative integer"
+  end
   if not fs.replace_file then
-    fs.init(package.config:sub(1, 1) == "\\" and { "win32" } or { "unix" })
+    fs.init(windows and { "win32" } or { "unix" })
   end
   local changes, paths = {}, {}
   for i, source in ipairs(the_patch.source) do
     local change, err = plan_file(source, the_patch.target[i], the_patch.epoch[i],
-      the_patch.hunks[i], strip, create_delete)
+      the_patch.hunks[i], strip, create_delete, the_patch.operation and the_patch.operation[i])
     if not change then return false, err end
-    local key = fs.absolute_name(change.path)
-    if package.config:sub(1, 1) == "\\" then key = key:lower() end
+    local key = windows and change.path:lower() or change.path
     if paths[key] then return false, "duplicate path: " .. change.path end
     paths[key] = true
     changes[i] = change

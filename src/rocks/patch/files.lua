@@ -36,8 +36,27 @@ local function write(path, contents)
    return true
 end
 
+-- Check every parent before following it. During staging, remember only the
+-- directories this operation created so an unsuccessful patch can undo them.
+function files.parents(path, created)
+   local parent
+   for part in path:gmatch("([^/]+)/") do
+      parent = parent and parent .. "/" .. part or part
+      local mode, err, code = lfs.symlinkattributes(parent, "mode")
+      if not mode and code == 2 then
+         if not created then return true end
+         local ok, msg = lfs.mkdir(parent)
+         if not ok then return nil, msg end
+         created[#created + 1] = parent
+      elseif mode ~= "directory" then
+         return nil, err or parent .. " is not a directory"
+      end
+   end
+   return true
+end
+
 local function make_stage(path)
-   local parent = path:match("^(.*[/\\])") or ""
+   local parent = path:match("^(.*/)") or ""
    for _ = 1, 32 do
       local dir = parent .. ".rocks-patch-" .. math.random(10000000, 99999999)
       -- Exclusive mkdir works on Lua versions without an exclusive fopen mode.
@@ -57,7 +76,9 @@ local function make_stage(path)
    return nil, "cannot allocate a temporary directory"
 end
 
-local function stage(change, needs_rollback)
+local function stage(change, needs_rollback, created)
+   local ready, reason = files.parents(change.path, change.kind == "create" and created or nil)
+   if not ready then return nil, reason end
    local dir, err = make_stage(change.path)
    if not dir then return nil, err end
    change.dir = dir
@@ -70,6 +91,9 @@ local function stage(change, needs_rollback)
    if change.kind == "edit" then
       ok, msg = fs.copy_permissions(change.path, change.new)
       if not ok then return nil, msg or "could not preserve permissions" end
+   elseif change.executable and package.config:sub(1, 1) ~= "\\" then
+      ok, msg = fs.set_permissions(change.new, "exec", "all")
+      if not ok then return nil, msg or "could not set executable permissions" end
    end
    if needs_rollback and change.kind == "edit" then
       -- Retain the original inode and its metadata when the volume allows it.
@@ -83,6 +107,8 @@ end
 
 local function publish(change)
    local path = change.path
+   local ready, reason = files.parents(path)
+   if not ready then return nil, reason end
    if change.kind == "create" then
       -- Never replace a file that appeared between validation and publication.
       if package.config:sub(1, 1) == "\\" then
@@ -125,7 +151,7 @@ local function rollback(changes, count, message)
    return message
 end
 
-local function cleanup(changes)
+local function cleanup(changes, undo_dirs)
    local warnings = {}
    for _, change in ipairs(changes) do
       if change.dir then
@@ -137,15 +163,21 @@ local function cleanup(changes)
          end
       end
    end
+   if undo_dirs then
+      for i = #undo_dirs, 1, -1 do
+         local ok, err = lfs.rmdir(undo_dirs[i])
+         if not ok then warnings[#warnings + 1] = undo_dirs[i] .. ": " .. tostring(err) end
+      end
+   end
    if #warnings > 0 then return "cleanup failed for " .. table.concat(warnings, ", ") end
 end
 
 -- Validate and render first, stage every output, then publish in order.
 -- Only synchronous filesystem failures can be rolled back here.
 function files.apply(changes)
-   local failure
+   local failure, created = nil, {}
    for _, change in ipairs(changes) do
-      local ok, err = stage(change, #changes > 1)
+      local ok, err = stage(change, #changes > 1, created)
       if not ok then
          failure = change.path .. ": " .. tostring(err)
          break
@@ -160,7 +192,7 @@ function files.apply(changes)
          end
       end
    end
-   local warning = cleanup(changes)
+   local warning = cleanup(changes, failure and created)
    if failure then
       if warning then failure = failure .. "; " .. warning end
       return false, failure
