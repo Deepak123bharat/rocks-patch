@@ -11,6 +11,7 @@
 local patch = {}
 
 local fs = require("rocks.fs")
+local storage = require("rocks.patch.files")
 local fun = require("rocks.fun")
 
 local io = io
@@ -415,16 +416,13 @@ local function find_hunk(file, h, hno)
 end
 
 local function load_file(filename)
-  local fp = assert(io.open(filename))
-  local file = {}
-  local readline = file_lines(fp)
-  while true do
-    local line = readline()
-    if not line then break end
-    table.insert(file, line)
+  local data, err = storage.read(filename)
+  if not data then return nil, err end
+  local lines = {}
+  for line in file_lines(string_as_file(data)) do
+    lines[#lines + 1] = line
   end
-  fp:close()
-  return file
+  return lines
 end
 
 local function find_hunks(file, hunks)
@@ -465,67 +463,34 @@ local function check_patched(file, hunks)
   return err ~= 'nomatch'
 end
 
-local function patch_hunks(srcname, tgtname, hunks)
-  local src = assert(io.open(srcname, "rb"))
-  local tgt = assert(io.open(tgtname, "wb"))
-
-  local src_readline = file_lines(src)
-
-  -- todo: detect linefeeds early - in apply_files routine
-  --       to handle cases when patch starts right from the first
-  --       line and no lines are processed. At the moment substituted
-  --       lineends may not be the same at the start and at the end
-  --       of patching. Also issue a warning about mixed lineends
-
-  local srclineno = 1
-  local lineends = {['\n']=0, ['\r\n']=0, ['\r']=0}
-  for hno, h in ipairs(hunks) do
-    debug(format("processing hunk %d for file %s", hno, tgtname))
-    -- skip to line just before hunk starts
-    while srclineno < h.startsrc do
-      local line = src_readline()
-      -- Python 'U' mode works only with text files
-      if endswith(line, "\r\n") then
-        lineends["\r\n"] = lineends["\r\n"] + 1
-      elseif endswith(line, "\n") then
-        lineends["\n"] = lineends["\n"] + 1
-      elseif endswith(line, "\r") then
-        lineends["\r"] = lineends["\r"] + 1
+-- Render the same snapshot that was validated. Do not reopen the original.
+local function render(file, hunks)
+  local output = {}
+  local index = 1
+  local newline
+  for _, h in ipairs(hunks) do
+    while index < h.startsrc do
+      local line = file[index]
+      local ending = line:match("([\r\n]+)$")
+      if ending then
+        if newline == nil then newline = ending
+        elseif newline ~= ending then newline = false end
       end
-      tgt:write(line)
-      srclineno = srclineno + 1
+      output[#output + 1] = line
+      index = index + 1
     end
 
-    for _,hline in ipairs(h.text) do
-      -- todo: check \ No newline at the end of file
-      if startswith(hline, "-") or startswith(hline, "\\") then
-        src_readline()
-        srclineno = srclineno + 1
-      else
-        if not startswith(hline, "+") then
-          src_readline()
-          srclineno = srclineno + 1
-        end
-        local line2write = hline:sub(2)
-        -- detect if line ends are consistent in source file
-        local sum = 0
-        for _,v in pairs(lineends) do if v > 0 then sum=sum+1 end end
-        if sum == 1 then
-          local newline
-          for k,v in pairs(lineends) do if v ~= 0 then newline = k end end
-          tgt:write(endlstrip(line2write) .. newline)
-        else -- newlines are mixed or unknown
-          tgt:write(line2write)
-        end
+    for _, line in ipairs(h.text) do
+      local op = line:sub(1, 1)
+      if op ~= "+" then index = index + 1 end
+      if op == "+" or op == " " then
+        local content = line:sub(2)
+        output[#output + 1] = newline and endlstrip(content) .. newline or content
       end
     end
   end
-  for line in src_readline do
-    tgt:write(line)
-  end
-  tgt:close()
-  src:close()
-  return true
+  for i = index, #file do output[#output + 1] = file[i] end
+  return table.concat(output)
 end
 
 local function strip_dirs(filename, strip)
@@ -537,16 +502,11 @@ local function strip_dirs(filename, strip)
 end
 
 local function write_new_file(filename, hunk)
-  local fh = io.open(filename, "wb")
-  if not fh then return false end
-  for _, hline in ipairs(hunk.text) do
-    if not hline:sub(1,1) == "+" then
-      return false, "malformed patch"
-    end
-    fh:write(hline:sub(2))
+  local lines = {}
+  for _, line in ipairs(hunk.text) do
+    lines[#lines + 1] = line:sub(2)
   end
-  fh:close()
-  return true
+  return storage.replace(filename, table.concat(lines))
 end
 
 local function patch_file(source, target, epoch, hunks, strip, create_delete)
@@ -580,7 +540,7 @@ local function patch_file(source, target, epoch, hunks, strip, create_delete)
   source = f2patch
 
   -- validate before patching
-  local file = load_file(source)
+  local file, err = load_file(source)
   local hunkno = 1
   local hunk = hunks[hunkno]
   local hunkfind = {}
@@ -588,7 +548,7 @@ local function patch_file(source, target, epoch, hunks, strip, create_delete)
   local canpatch = false
   local hunklineno
   if not file then
-    return nil, "failed reading file " .. source
+    return false, err or "failed reading file " .. source
   end
 
   if create_delete then
@@ -686,30 +646,23 @@ local function patch_file(source, target, epoch, hunks, strip, create_delete)
                    backupname))
     return false
   end
-  local ok = os.rename(source, backupname)
-  if not ok then
-    warning(format("failed backing up %s when patching", source))
-    return false
-  end
-  patch_hunks(backupname, source, hunks)
-  info(format("successfully patched %s", source))
-  os.remove(backupname)
-  return true
+  return storage.replace(source, render(file, hunks))
 end
 
 function patch.apply_patch(the_patch, strip, create_delete)
-  local all_ok = true
-  local total = #the_patch.source
-  for fileno, source in ipairs(the_patch.source) do
-    local target = the_patch.target[fileno]
-    local hunks = the_patch.hunks[fileno]
-    local epoch = the_patch.epoch[fileno]
-    info(format("processing %d/%d:\t %s", fileno, total, source))
-    local ok = patch_file(source, target, epoch, hunks, strip, create_delete)
-    all_ok = all_ok and ok
+  if not fs.replace_file then
+    fs.init(package.config:sub(1, 1) == "\\" and { "win32" } or { "unix" })
   end
-  -- todo: check for premature eof
-  return all_ok
+  local all_ok, first_error = true, nil
+  for i, source in ipairs(the_patch.source) do
+    local ok, err = patch_file(source, the_patch.target[i], the_patch.epoch[i],
+      the_patch.hunks[i], strip, create_delete)
+    if not ok then
+      first_error = first_error or err or "could not patch " .. source
+      all_ok = false
+    end
+  end
+  return all_ok, first_error
 end
 
 return patch
