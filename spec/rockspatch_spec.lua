@@ -1,6 +1,5 @@
 local patch = require("rocks.patch")
-local fs = require("rocks.fs")
-local sysdetect = require("rocks.sysdetect")
+local t = require("spec.support")
 
 local lao =
 [[The Nameless is the origin of Heaven and Earth;
@@ -126,154 +125,54 @@ local invalid_patch3 =
 ? ...
 +The door of all subtleties!]]
 
-describe("Luarocks patch test #unit", function()
+describe("unified diff examples", function()
+   before_each(t.setup)
+   after_each(t.teardown)
 
-   --- Create a file containing a string.
-   -- @param pathname string: path to file.
-   -- @param str string: content of the file.
-   local write_file = function (pathname, str, finally)
-         local file = assert(io.open(pathname, "w"))
-         file:write(str)
-         file:close()
-         if finally then
-            finally(function()
-               os.remove(pathname)
-            end)
-         end
-   end
+   it("reads patch files and reports invalid input", function()
+      t.write("test.patch", valid_patch1)
+      local parsed, valid = patch.read_patch("test.patch")
+      assert.is_true(valid)
+      assert.is_table(parsed)
 
-   local function get_tmp_path()
-      local path = os.tmpname()
-      if package.config:sub(1,1) == "\\" and not path:find(":") then
-         path = os.getenv("TEMP") .. path
-      end
-      os.remove(path)
-      return path
-   end
-
-   local platform_sets = {
-      freebsd = { unix = true, bsd = true, freebsd = true },
-      openbsd = { unix = true, bsd = true, openbsd = true },
-      solaris = { unix = true, solaris = true },
-      windows = { windows = true, win32 = true },
-      cygwin = { unix = true, cygwin = true },
-      macosx = { unix = true, bsd = true, macosx = true, macos = true },
-      netbsd = { unix = true, bsd = true, netbsd = true },
-      haiku = { unix = true, haiku = true },
-      linux = { unix = true, linux = true },
-      mingw = { windows = true, win32 = true, mingw32 = true, mingw = true },
-      msys = { unix = true, cygwin = true, msys = true },
-      msys2_mingw_w64 = { windows = true, win32 = true, mingw32 = true, mingw = true, msys = true, msys2_mingw_w64 = true },
-   }
-   
-   setup(function ()
-      local plats = {}
-      local sys, _ = sysdetect.detect()
-      if platform_sets[sys] then
-         for platforms, _ in pairs(platform_sets[sys]) do
-               plats[#plats+1] = platforms
-         end
-      end
-       
-      fs.init(plats)
-   end)
-   
-   describe("patch.read_patch", function()
-      it("returns a table with the patch file info and the result of parsing the file", function()
-         local t, result
-
-         write_file("test.patch", valid_patch1, finally)
-         t, result = patch.read_patch("test.patch")
-         assert.truthy(result)
-         assert.truthy(t)
-
-         write_file("test.patch", invalid_patch1, finally)
-         t, result = patch.read_patch("test.patch")
-         assert.falsy(result)
-         assert.truthy(t)
-
-         write_file("test.patch", invalid_patch2, finally)
-         t, result = patch.read_patch("test.patch")
-         assert.falsy(result)
-         assert.truthy(t)
-
-         write_file("test.patch", invalid_patch3, finally)
-         t, result = patch.read_patch("test.patch")
-         assert.falsy(result)
-         assert.truthy(t)
-      end)
-   end)
-
-   describe("patch.apply_patch", function()
-      local tmpdir
-      local olddir
-
-      before_each(function()
-         tmpdir = get_tmp_path()
-         olddir = lfs.currentdir()
-         lfs.mkdir(tmpdir)
-         lfs.chdir(tmpdir)
-
-         write_file("lao", tzu, finally)
-         write_file("tzu", lao, finally)
-      end)
-
-      after_each(function()
-         if olddir then
-            lfs.chdir(olddir)
-            if tmpdir then
-               lfs.rmdir(tmpdir)
-            end
-         end
-      end)
-
-      it("applies the given patch and returns the result of patching", function()
-         write_file("test.patch", valid_patch1, finally)
-         local p = patch.read_patch("test.patch")
-         local result = patch.apply_patch(p)
-         assert.truthy(result)
-         local file = assert(io.open("lao", "r"))
-         assert.same(lao, file:read("*a"))
-         file:close()
-      end)
-
-      it("applies the given patch with custom arguments and returns the result of patching", function()
-         write_file("test.patch", valid_patch2, finally)
-         local p = patch.read_patch("test.patch")
-         local result = patch.apply_patch(p, nil, true)
-         assert.truthy(result)
-         local file = assert(io.open("created.txt", "r"))
-         assert.same("created\n", file:read("*a"))
-         file:close()
-         os.remove("created.txt")
-      end)
-
-      it("fails if the patch file is invalid", function()
-         write_file("test.patch", invalid_patch1, finally)
-         local p = patch.read_patch("test.patch")
-         local result, err = patch.apply_patch(p)
-         assert.is_false(result)
+      for _, data in ipairs({ invalid_patch1, invalid_patch2, invalid_patch3 }) do
+         t.write("test.patch", data)
+         local invalid, ok, err = patch.read_patch("test.patch")
+         assert.is_false(ok)
+         assert.is_table(invalid)
          assert.is_string(err)
-      end)
+      end
+   end)
 
-      it("returns false if the files from the patch doesn't exist", function()
-         os.remove("lao")
-         os.remove("tzu")
+   it("applies a multi-hunk patch read from disk", function()
+      t.write("lao", tzu)
+      t.write("test.patch", valid_patch1)
+      local parsed = patch.read_patch("test.patch")
+      assert(patch.apply_patch(parsed))
+      assert.same(lao, t.read("lao"))
+   end)
 
-         write_file("test.patch", valid_patch1, finally)
-         local p = patch.read_patch("test.patch")
-         local result = patch.apply_patch(p)
-         assert.falsy(result)
-      end)
+   it("supports optional arguments and creation", function()
+      assert(patch.apply_patch(t.parse(valid_patch2), nil, true))
+      assert.same("created\n", t.read("created.txt"))
+   end)
 
-      it("returns false if the target file was already patched", function()
-         write_file("test.patch", valid_patch1, finally)
-         local p = patch.read_patch("test.patch")
-         local result = patch.apply_patch(p)
-         assert.truthy(result)
+   it("returns a diagnostic for invalid patch data", function()
+      local parsed = patch.read_patch("test.patch", invalid_patch1)
+      local ok, err = patch.apply_patch(parsed)
+      assert.is_false(ok)
+      assert.is_string(err)
+   end)
 
-         result = patch.apply_patch(p)
-         assert.falsy(result)
-      end)
+   it("fails if neither filename exists", function()
+      assert.is_false(patch.apply_patch(t.parse(valid_patch1)))
+   end)
+
+   it("rejects a multi-hunk patch applied a second time", function()
+      t.write("lao", tzu)
+      local parsed = t.parse(valid_patch1)
+      assert(patch.apply_patch(parsed))
+      assert.is_false(patch.apply_patch(parsed))
+      assert.same(lao, t.read("lao"))
    end)
 end)
