@@ -52,21 +52,28 @@ local function make_stage(path)
          end
          return dir
       end
-      if not lfs.symlinkattributes(dir) then return nil, err end
+      if not lfs.symlinkattributes(dir, "mode") then return nil, err end
    end
    return nil, "cannot allocate a temporary directory"
 end
 
-function files.replace(path, contents)
+function files.replace(path, contents, creating)
    local dir, err = make_stage(path)
    if not dir then return false, err end
 
    local staged = dir .. "/new"
    local ok, msg = write(staged, contents)
-   if ok then
+   if ok and creating then
+      -- Never replace a file that appeared between validation and publication.
+      if package.config:sub(1, 1) == "\\" then
+         ok, msg = os.rename(staged, path)
+      else
+         ok, msg = lfs.link(staged, path)
+      end
+   elseif ok then
       ok, msg = fs.replace_file(path, staged)
    end
-   if not ok then os.remove(staged) end
+   if not ok or creating then os.remove(staged) end
    lfs.rmdir(dir)
    if not ok then return false, msg end
    return true
