@@ -57,26 +57,111 @@ local function make_stage(path)
    return nil, "cannot allocate a temporary directory"
 end
 
-function files.replace(path, contents, creating)
-   local dir, err = make_stage(path)
-   if not dir then return false, err end
+local function stage(change, needs_rollback)
+   local dir, err = make_stage(change.path)
+   if not dir then return nil, err end
+   change.dir = dir
+   change.new = dir .. "/new"
+   change.old = dir .. "/original"
+   if change.kind == "delete" then return true end
 
-   local staged = dir .. "/new"
-   local ok, msg = write(staged, contents)
-   if ok and creating then
+   local ok, msg = write(change.new, change.output)
+   if not ok then return nil, msg end
+   if needs_rollback and change.kind == "edit" then
+      -- Retain the original inode and its metadata when the volume allows it.
+      -- If links are unavailable, make a checked copy before touching any file.
+      if not lfs.link(change.path, change.old) then
+         return fs.copy(change.path, change.old)
+      end
+   end
+   return true
+end
+
+local function publish(change)
+   local path = change.path
+   if change.kind == "create" then
       -- Never replace a file that appeared between validation and publication.
       if package.config:sub(1, 1) == "\\" then
-         ok, msg = os.rename(staged, path)
-      else
-         ok, msg = lfs.link(staged, path)
+         return os.rename(change.new, path)
       end
-   elseif ok then
-      ok, msg = fs.replace_file(path, staged)
+      return lfs.link(change.new, path)
    end
-   if not ok or creating then os.remove(staged) end
-   lfs.rmdir(dir)
-   if not ok then return false, msg end
-   return true
+
+   -- Do not commit a stale plan if an input changed during staging.
+   if lfs.symlinkattributes(path, "mode") ~= "file" then
+      return nil, "source is no longer a regular file"
+   end
+   local current, err = files.read(path)
+   if not current then return nil, err end
+   if current ~= change.input then return nil, "source changed during staging" end
+
+   if change.kind == "delete" then
+      return os.rename(path, change.old)
+   end
+   return fs.replace_file(path, change.new)
+end
+
+local function rollback(changes, count, message)
+   for i = count, 1, -1 do
+      local change = changes[i]
+      local ok, err
+      if change.kind == "create" then
+         ok, err = os.remove(change.path)
+      else
+         ok, err = fs.replace_file(change.path, change.old)
+      end
+      if not ok then
+         message = message .. "; failed to restore " .. change.path .. ": " .. tostring(err)
+         if change.kind ~= "create" then
+            change.retain = true
+            message = message .. " (original kept at " .. change.old .. ")"
+         end
+      end
+   end
+   return message
+end
+
+local function cleanup(changes)
+   local warnings = {}
+   for _, change in ipairs(changes) do
+      if change.dir then
+         os.remove(change.new)
+         if not change.retain then
+            os.remove(change.old)
+            local ok, err = lfs.rmdir(change.dir)
+            if not ok then warnings[#warnings + 1] = change.dir .. ": " .. tostring(err) end
+         end
+      end
+   end
+   if #warnings > 0 then return "cleanup failed for " .. table.concat(warnings, ", ") end
+end
+
+-- Validate and render first, stage every output, then publish in order.
+-- Only synchronous filesystem failures can be rolled back here.
+function files.apply(changes)
+   local failure
+   for _, change in ipairs(changes) do
+      local ok, err = stage(change, #changes > 1)
+      if not ok then
+         failure = change.path .. ": " .. tostring(err)
+         break
+      end
+   end
+   if not failure then
+      for i, change in ipairs(changes) do
+         local ok, err = publish(change)
+         if not ok then
+            failure = rollback(changes, i - 1, change.path .. ": " .. tostring(err))
+            break
+         end
+      end
+   end
+   local warning = cleanup(changes)
+   if failure then
+      if warning then failure = failure .. "; " .. warning end
+      return false, failure
+   end
+   return true, warning
 end
 
 return files
