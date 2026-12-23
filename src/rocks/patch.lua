@@ -15,7 +15,6 @@ local storage = require("rocks.patch.files")
 local fun = require("rocks.fun")
 
 local io = io
-local os = os
 local lfs = require("lfs")
 local string = string
 local table = table
@@ -422,10 +421,10 @@ local function load_file(filename)
   for line in file_lines(string_as_file(data)) do
     lines[#lines + 1] = line
   end
-  return lines
+  return lines, nil, data
 end
 
--- Render the same snapshot that was validated. Do not reopen the original.
+-- Render exactly the snapshot that was validated.
 local function render(file, hunks, positions)
   local output = {}
   local index = 1
@@ -476,10 +475,10 @@ local function creation(path, hunks)
   end
   if #lines ~= h.linestgt then return false, "incomplete creation for " .. path end
   if lfs.symlinkattributes(path, "mode") then return false, path .. " already exists" end
-  return storage.replace(path, table.concat(lines), true)
+  return { kind = "create", path = path, output = table.concat(lines) }
 end
 
-local function patch_file(source, target, epoch, hunks, strip, create_delete)
+local function plan_file(source, target, epoch, hunks, strip, create_delete)
   if not hunks or #hunks == 0 then return false, "missing hunks" end
   local h = hunks[1]
   local creating = source == "/dev/null" or (epoch and h.startsrc == 0 and h.linessrc == 0)
@@ -501,21 +500,19 @@ local function patch_file(source, target, epoch, hunks, strip, create_delete)
     return false, "backup already exists for " .. path
   end
 
-  local file, read_err = load_file(path)
+  local file, read_err, input = load_file(path)
   if not file then return false, read_err end
   if deleting then
     if #hunks ~= 1 or h.invalid or h.startsrc ~= 1 or h.linessrc ~= #file
        or h.starttgt ~= 0 or h.linestgt ~= 0 or not matches(file, h, 1) then
       return false, "deletion does not match " .. path
     end
-    local ok, msg = os.remove(path)
-    if not ok then return false, msg end
-    return true
+    return { kind = "delete", path = path, input = input }
   end
 
   local positions, match_err = find_hunks(file, hunks)
   if not positions then return false, path .. ": " .. match_err end
-  return storage.replace(path, render(file, hunks, positions))
+  return { kind = "edit", path = path, input = input, output = render(file, hunks, positions) }
 end
 
 function patch.apply_patch(the_patch, strip, create_delete)
@@ -525,16 +522,18 @@ function patch.apply_patch(the_patch, strip, create_delete)
   if not fs.replace_file then
     fs.init(package.config:sub(1, 1) == "\\" and { "win32" } or { "unix" })
   end
-  local all_ok, first_error = true, nil
+  local changes, paths = {}, {}
   for i, source in ipairs(the_patch.source) do
-    local ok, err = patch_file(source, the_patch.target[i], the_patch.epoch[i],
+    local change, err = plan_file(source, the_patch.target[i], the_patch.epoch[i],
       the_patch.hunks[i], strip, create_delete)
-    if not ok then
-      first_error = first_error or err or "could not patch " .. source
-      all_ok = false
-    end
+    if not change then return false, err end
+    local key = fs.absolute_name(change.path)
+    if package.config:sub(1, 1) == "\\" then key = key:lower() end
+    if paths[key] then return false, "duplicate path: " .. change.path end
+    paths[key] = true
+    changes[i] = change
   end
-  return all_ok, first_error
+  return storage.apply(changes)
 end
 
 return patch
