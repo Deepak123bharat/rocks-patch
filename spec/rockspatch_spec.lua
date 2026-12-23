@@ -52,25 +52,11 @@ local valid_patch1 =
 +The door of all subtleties!]]
 
 local valid_patch2 =
-[[--- /dev/null	1969-02-21 23:30:39.942229878 -0800
-+++ tzu	2002-02-21 23:30:50.442260588 -0800
-@@ -1,7 +1,6 @@
--The Way that can be told of is not the eternal Way;
--The name that can be named is not the eternal name.
- The Nameless is the origin of Heaven and Earth;
--The Named is the mother of all things.
-+The named is the mother of all things.
-+
- Therefore let there always be non-being,
-   so we may see their subtlety,
- And let there always be being,
-@@ -9,3 +8,6 @@
- The two are the same,
- But after they are produced,
-   they have different names.
-+They both may be called deep and profound.
-+Deeper and more profound,
-+The door of all subtleties!]]
+[[--- /dev/null
++++ created.txt
+@@ -0,0 +1 @@
++created
+]]
 
 local invalid_patch1 =
 [[--- lao	2002-02-21 23:30:39.942229878 -0800
@@ -252,6 +238,10 @@ describe("Luarocks patch test #unit", function()
          local p = patch.read_patch("test.patch")
          local result = patch.apply_patch(p, nil, true)
          assert.truthy(result)
+         local file = assert(io.open("created.txt", "r"))
+         assert.same("created\n", file:read("*a"))
+         file:close()
+         os.remove("created.txt")
       end)
 
       it("fails if the patch file is invalid", function()

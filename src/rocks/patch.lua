@@ -16,6 +16,7 @@ local fun = require("rocks.fun")
 
 local io = io
 local os = os
+local lfs = require("lfs")
 local string = string
 local table = table
 local format = string.format
@@ -47,14 +48,6 @@ local function table_copy(t)
   for k,v in pairs(t) do t2[k] = v end
   return t2
 end
-
-local function exists(filename)
-  local fh = io.open(filename)
-  local result = fh ~= nil
-  if fh then fh:close() end
-  return result
-end
-local function isfile() return true end --FIX?
 
 local function string_as_file(s)
    return {
@@ -470,71 +463,59 @@ local function strip_dirs(filename, strip)
   return filename
 end
 
-local function write_new_file(filename, hunk)
+local function creation(path, hunks)
+  local h = hunks[1]
+  if #hunks ~= 1 or h.invalid or h.startsrc ~= 0 or h.linessrc ~= 0 or h.starttgt ~= 1 then
+    return false, "invalid creation for " .. path
+  end
+
   local lines = {}
-  for _, line in ipairs(hunk.text) do
+  for _, line in ipairs(h.text) do
+    if line:sub(1, 1) ~= "+" then return false, "invalid creation for " .. path end
     lines[#lines + 1] = line:sub(2)
   end
-  return storage.replace(filename, table.concat(lines))
+  if #lines ~= h.linestgt then return false, "incomplete creation for " .. path end
+  if lfs.symlinkattributes(path, "mode") then return false, path .. " already exists" end
+  return storage.replace(path, table.concat(lines), true)
 end
 
 local function patch_file(source, target, epoch, hunks, strip, create_delete)
-  local create_file = false
-  if create_delete then
-    local is_src_epoch = epoch and #hunks == 1 and hunks[1].startsrc == 0 and hunks[1].linessrc == 0
-    if is_src_epoch or source == "/dev/null" then
-      info(format("will create %s", target))
-      create_file = true
-    end
+  if not hunks or #hunks == 0 then return false, "missing hunks" end
+  local h = hunks[1]
+  local creating = source == "/dev/null" or (epoch and h.startsrc == 0 and h.linessrc == 0)
+  local deleting = target == "/dev/null" or (epoch and h.starttgt == 0 and h.linestgt == 0)
+  if (creating or deleting) and not create_delete then
+    return false, "file creation and deletion are disabled"
   end
-  if create_file then
-    return write_new_file(fs.absolute_name(strip_dirs(target, strip)), hunks[1])
+  if creating and deleting then return false, "conflicting file operations" end
+  if creating then return creation(strip_dirs(target, strip), hunks) end
+
+  local path = strip_dirs(source, strip)
+  local mode, err, code = lfs.symlinkattributes(path, "mode")
+  if not mode and code == 2 and not deleting then
+    path = strip_dirs(target, strip)
+    mode, err = lfs.symlinkattributes(path, "mode")
   end
-  source = strip_dirs(source, strip)
-  local f2patch = source
-  if not exists(f2patch) then
-    f2patch = strip_dirs(target, strip)
-    f2patch = fs.absolute_name(f2patch)
-    if not exists(f2patch) then  --FIX:if f2patch nil
-      warning(format("source/target file does not exist\n--- %s\n+++ %s",
-              source, f2patch))
-      return false
-    end
-  end
-  if not isfile(f2patch) then
-    warning(format("not a file - %s", f2patch))
-    return false
+  if mode ~= "file" then return false, err or path .. " is not a regular file" end
+  if lfs.symlinkattributes(path .. ".orig", "mode") then
+    return false, "backup already exists for " .. path
   end
 
-  source = f2patch
-
-  -- validate before patching
-  local file, err = load_file(source)
-  if not file then
-    return false, err or "failed reading file " .. source
-  end
-
-  if create_delete then
-    if epoch and #hunks == 1 and hunks[1].starttgt == 0 and hunks[1].linestgt == 0 then
-      local ok = os.remove(source)
-      if not ok then
-        return false
-      end
-      info(format("successfully removed %s", source))
-      return true
+  local file, read_err = load_file(path)
+  if not file then return false, read_err end
+  if deleting then
+    if #hunks ~= 1 or h.invalid or h.startsrc ~= 1 or h.linessrc ~= #file
+       or h.starttgt ~= 0 or h.linestgt ~= 0 or not matches(file, h, 1) then
+      return false, "deletion does not match " .. path
     end
+    local ok, msg = os.remove(path)
+    if not ok then return false, msg end
+    return true
   end
 
   local positions, match_err = find_hunks(file, hunks)
-  if not positions then return false, source .. ": " .. match_err end
-
-  local backupname = source .. ".orig"
-  if exists(backupname) then
-    warning(format("can't backup original file to %s - aborting",
-                   backupname))
-    return false
-  end
-  return storage.replace(source, render(file, hunks, positions))
+  if not positions then return false, path .. ": " .. match_err end
+  return storage.replace(path, render(file, hunks, positions))
 end
 
 function patch.apply_patch(the_patch, strip, create_delete)
