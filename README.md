@@ -6,16 +6,18 @@ Read and apply unified text diffs in Lua. `rocks.patch` checks all source lines
 and stages the changed files before replacing any originals. Creation and
 deletion require an explicit opt-in.
 
-## Install from a checkout
+## Installation
 
 Use Lua 5.1–5.4 or LuaJIT 2.1 and LuaRocks 3. A C compiler may be needed
 to build the platform dependencies of [rocks-fs](https://github.com/Deepak123bharat/rocks-fs).
 
 ```sh
-git clone https://github.com/Deepak123bharat/rocks-patch.git
-cd rocks-patch
-luarocks make rocks-patch-dev-1.rockspec
+luarocks install rocks-patch
 ```
+
+To pin [v0.1.0](https://luarocks.org/modules/deepak123bharat/rocks-patch/0.1.0-1),
+run `luarocks install rocks-patch 0.1.0-1`. See the [changelog](CHANGELOG.md)
+for compatibility notes.
 
 ## Apply a patch
 
@@ -93,9 +95,11 @@ requires a filesystem that supports hard links.
 
 ## Development
 
-From a checkout, build the development rock and run the tests.
+Clone the repository, build the development rock and run the tests.
 
 ```sh
+git clone https://github.com/Deepak123bharat/rocks-patch.git
+cd rocks-patch
 luarocks lint rocks-patch-dev-1.rockspec
 luarocks make rocks-patch-dev-1.rockspec
 lua spec/standalone.lua
@@ -104,6 +108,7 @@ luarocks test rocks-patch-dev-1.rockspec
 
 LuaRocks installs Busted for the test suite. To check the public types,
 install `tl` with LuaRocks and run `tl check spec/types.tl`.
+Maintainers can follow the [release guide](RELEASING.md).
 
 ## License
 
