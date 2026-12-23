@@ -28,7 +28,8 @@ And let there always be being,
   so we may see their outcome.
 The two are the same,
 But after they are produced,
-  they have different names.]]
+  they have different names.
+]]
 
 local valid_patch1 =
 [[--- lao	2002-02-21 23:30:39.942229878 -0800
@@ -231,6 +232,9 @@ describe("Luarocks patch test #unit", function()
          local p = patch.read_patch("test.patch")
          local result = patch.apply_patch(p)
          assert.truthy(result)
+         local file = assert(io.open("lao", "r"))
+         assert.same(lao, file:read("*a"))
+         file:close()
       end)
 
       it("applies the given patch with custom arguments and returns the result of patching", function()

@@ -92,6 +92,9 @@ local function read_file(lines, i, files)
    local old_end, new_end = 0, 0
    i = i + 2
    while lines[i] and lines[i]:sub(1, 2) == "@@" do
+      if #hunks > 0 and next(hunks[#hunks].no_newline) then
+         return nil, i, "hunk follows an end-of-file marker"
+      end
       local h, next_line, err = read_hunk(lines, i, stats)
       if not h then return nil, next_line, err end
       -- A zero-length range names the line immediately before the insertion.
