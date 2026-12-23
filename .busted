@@ -1,0 +1,6 @@
+-- LuaRocks can omit the project root from the Windows module search path.
+return {
+   default = {
+      lpath = "./src/?.lua;./?.lua",
+   },
+}

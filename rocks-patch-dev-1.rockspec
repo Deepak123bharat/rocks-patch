@@ -2,47 +2,44 @@ rockspec_format = "3.0"
 package = "rocks-patch"
 version = "dev-1"
 source = {
-	url = "git://github.com/Deepak123bharat/rocks-patch",
+   url = "git+https://github.com/Deepak123bharat/rocks-patch.git",
 }
 description = {
-	summary = "Patch utility to apply unified diffs.",
-	detailed = [[
-		http://lua-users.org/wiki/LuaPatch
-		
-		(c) 2008 David Manura, Licensed under the same terms as Lua (MIT license).
- 		Code is heavily based on the Python-based patch.py version 8.06-1
-   		Copyright (c) 2008 rainforce.org, MIT License
-  		Project home: http://code.google.com/p/python-patch/ .
-   		Version 0.1
-	]],
-	homepage = "https://github.com/Deepak123bharat/rocks-patch", 
-	license = "MIT" 
+   summary = "Read and apply unified text diffs in Lua",
+   detailed = [[
+      Parse unified diffs from a file or string, check source lines and stage
+      multi-file changes before applying them. File creation and deletion are
+      opt-in. Includes Teal declarations for the rocks.patch module.
+   ]],
+   homepage = "https://github.com/Deepak123bharat/rocks-patch",
+   license = "MIT",
 }
 dependencies = {
-	"lua >= 5.1, < 5.5",
-	"rocks-fs >= 0.1.0",
-	"luafilesystem",
+   "lua >= 5.1, < 5.5",
+   "rocks-fs >= 0.1.0",
+   "luafilesystem",
 }
 build = {
-	type = "builtin",
-	modules = {
-		["rocks.patch"] = "src/rocks/patch.lua",
-		["rocks.patch.files"] = "src/rocks/patch/files.lua",
-		["rocks.patch.parser"] = "src/rocks/patch/parser.lua",
-	}
+   type = "builtin",
+   modules = {
+      ["rocks.patch"] = "src/rocks/patch.lua",
+      ["rocks.patch.files"] = "src/rocks/patch/files.lua",
+      ["rocks.patch.parser"] = "src/rocks/patch/parser.lua",
+   },
+   install = {
+      lua = {
+         ["rocks.patch"] = "src/rocks/patch.d.tl",
+      },
+   },
 }
 test_dependencies = {
-   "busted-htest",
-   "rocks-sysdetect",
+   "busted >= 2.0",
 }
 test = {
    type = "busted",
    platforms = {
       windows = {
-         flags = { "--exclude-tags=ssh,git,unix" }
+         flags = { "--exclude-tags=unix" },
       },
-      unix = {
-         flags = { "--exclude-tags=ssh,git" }
-      }
-   }
+   },
 }
