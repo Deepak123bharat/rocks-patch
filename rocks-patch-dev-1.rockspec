@@ -20,13 +20,15 @@ description = {
 }
 dependencies = {
 	"lua >= 5.1, < 5.5",
-	"rocks-fs",
+	"rocks-fs >= 0.1.0",
+	"luafilesystem",
 	"rocks-fun",
 }
 build = {
 	type = "builtin",
 	modules = {
 		["rocks.patch"] = "src/rocks/patch.lua",
+		["rocks.patch.files"] = "src/rocks/patch/files.lua",
 	}
 }
 test_dependencies = {
