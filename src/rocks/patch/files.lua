@@ -67,6 +67,10 @@ local function stage(change, needs_rollback)
 
    local ok, msg = write(change.new, change.output)
    if not ok then return nil, msg end
+   if change.kind == "edit" then
+      ok, msg = fs.copy_permissions(change.path, change.new)
+      if not ok then return nil, msg or "could not preserve permissions" end
+   end
    if needs_rollback and change.kind == "edit" then
       -- Retain the original inode and its metadata when the volume allows it.
       -- If links are unavailable, make a checked copy before touching any file.

@@ -34,10 +34,15 @@ end
 
 local function matches(file, hunk, start)
   local index = start
-  for _, line in ipairs(hunk.text) do
+  for i, line in ipairs(hunk.text) do
     local op = line:sub(1, 1)
     if op == " " or op == "-" then
       if not file[index] or endlstrip(file[index]) ~= endlstrip(line:sub(2)) then
+        return false
+      end
+      local marked = hunk.no_newline and hunk.no_newline[i]
+      local terminated = file[index]:match("[\r\n]$")
+      if (marked and terminated) or (not marked and not terminated and line:match("[\r\n]$")) then
         return false
       end
       index = index + 1
@@ -87,33 +92,50 @@ local function load_file(filename)
   return parser.lines(data), nil, data
 end
 
--- Render exactly the snapshot that was validated.
+-- Infer a terminator before the first hunk too. Mixed files retain their
+-- untouched bytes and use the patch's own endings for new lines.
+local function consistent_ending(file)
+  local ending
+  for _, line in ipairs(file) do
+    local current = line:match("([\r\n]+)$")
+    if current then
+      if ending and ending ~= current then return nil end
+      ending = current
+    end
+  end
+  return ending
+end
+
+local function added_line(hunk, index, ending)
+  local text = hunk.text[index]:sub(2)
+  if hunk.no_newline and hunk.no_newline[index] then return endlstrip(text) end
+  if ending and text:match("[\r\n]$") then return endlstrip(text) .. ending end
+  return text
+end
+
 local function render(file, hunks, positions)
   local output = {}
   local index = 1
-  local newline
+  local ending = consistent_ending(file)
   for i, h in ipairs(hunks) do
     while index < positions[i] do
-      local line = file[index]
-      local ending = line:match("([\r\n]+)$")
-      if ending then
-        if newline == nil then newline = ending
-        elseif newline ~= ending then newline = false end
-      end
-      output[#output + 1] = line
+      output[#output + 1] = file[index]
       index = index + 1
     end
-
-    for _, line in ipairs(h.text) do
+    for j, line in ipairs(h.text) do
       local op = line:sub(1, 1)
-      if op ~= "+" then index = index + 1 end
-      if op == "+" or op == " " then
-        local content = line:sub(2)
-        output[#output + 1] = newline and endlstrip(content) .. newline or content
+      if op == "+" then
+        output[#output + 1] = added_line(h, j, ending)
+      else
+        if op == " " then output[#output + 1] = file[index] end
+        index = index + 1
       end
     end
   end
   for i = index, #file do output[#output + 1] = file[i] end
+  for i = 1, #output - 1 do
+    if not output[i]:match("[\r\n]$") then return nil, "missing newline before end of output" end
+  end
   return table.concat(output)
 end
 
@@ -132,9 +154,9 @@ local function creation(path, hunks)
   end
 
   local lines = {}
-  for _, line in ipairs(h.text) do
+  for i, line in ipairs(h.text) do
     if line:sub(1, 1) ~= "+" then return false, "invalid creation for " .. path end
-    lines[#lines + 1] = line:sub(2)
+    lines[#lines + 1] = added_line(h, i)
   end
   if #lines ~= h.linestgt then return false, "incomplete creation for " .. path end
   if lfs.symlinkattributes(path, "mode") then return false, path .. " already exists" end
@@ -175,7 +197,9 @@ local function plan_file(source, target, epoch, hunks, strip, create_delete)
 
   local positions, match_err = find_hunks(file, hunks)
   if not positions then return false, path .. ": " .. match_err end
-  return { kind = "edit", path = path, input = input, output = render(file, hunks, positions) }
+  local output, err = render(file, hunks, positions)
+  if not output then return false, path .. ": " .. err end
+  return { kind = "edit", path = path, input = input, output = output }
 end
 
 function patch.apply_patch(the_patch, strip, create_delete)
